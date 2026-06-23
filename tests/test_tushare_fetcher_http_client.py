@@ -60,6 +60,28 @@ class TestTushareHttpClient(unittest.TestCase):
         )
         self.assertEqual(df.to_dict(orient="records"), [{"ts_code": "600519.SH", "close": 1688.0}])
 
+    def test_query_uses_env_configured_pro_endpoint(self) -> None:
+        with patch.dict("os.environ", {"TUSHARE_API_URL": "http://127.0.0.1:8004/api/asv3/tushare-proxy"}):
+            client = _TushareHttpClient(token="demo-token", timeout=15)
+        response = MagicMock(
+            status_code=200,
+            text=json.dumps(
+                {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "close"],
+                        "items": [["600519.SH", 1688.0]],
+                    },
+                }
+            ),
+        )
+
+        with patch("data_provider.tushare_fetcher.requests.post", return_value=response) as post_mock:
+            client.daily(ts_code="600519.SH", start_date="20260320", end_date="20260325")
+
+        post_mock.assert_called_once()
+        self.assertEqual(post_mock.call_args.args[0], "http://127.0.0.1:8004/api/asv3/tushare-proxy")
+
 
 class TestTushareFetcherInit(unittest.TestCase):
     """Ensure fetcher initialization no longer depends on the tushare SDK package."""

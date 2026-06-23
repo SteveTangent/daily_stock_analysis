@@ -75,10 +75,10 @@ def _is_us_code(stock_code: str) -> bool:
 class _TushareHttpClient:
     """Lightweight Tushare Pro client that does not require the tushare SDK."""
 
-    def __init__(self, token: str, timeout: int = 30, api_url: str = "http://api.tushare.pro") -> None:
+    def __init__(self, token: str, timeout: int = 30, api_url: Optional[str] = None) -> None:
         self._token = token
         self._timeout = timeout
-        self._api_url = api_url
+        self._api_url = api_url or os.getenv("TUSHARE_API_URL", "http://api.tushare.pro")
 
     def query(self, api_name: str, fields: str = "", **kwargs) -> pd.DataFrame:
         req_params = {
