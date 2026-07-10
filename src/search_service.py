@@ -298,6 +298,11 @@ class TavilySearchProvider(BaseSearchProvider):
     
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "Tavily")
+
+    @staticmethod
+    def _is_key_quota_error(response: SearchResponse) -> bool:
+        text = (response.error_message or "").lower()
+        return any(marker in text for marker in ("quota", "rate limit", "limit", "429"))
     
     def _do_search(
         self,
@@ -382,11 +387,7 @@ class TavilySearchProvider(BaseSearchProvider):
         topic: Optional[str] = None,
     ) -> SearchResponse:
         """执行 Tavily 搜索，可按调用方选择是否启用新闻 topic。"""
-        if topic is None:
-            return super().search(query, max_results=max_results, days=days)
-
-        api_key = self._get_next_key()
-        if not api_key:
+        if not self._api_keys:
             return SearchResponse(
                 query=query,
                 results=[],
@@ -395,31 +396,53 @@ class TavilySearchProvider(BaseSearchProvider):
                 error_message=f"{self._name} 未配置 API Key"
             )
 
-        start_time = time.time()
-        try:
-            response = self._do_search(query, api_key, max_results, days=days, topic=topic)
-            response.search_time = time.time() - start_time
+        last_response: Optional[SearchResponse] = None
+        for _ in range(len(self._api_keys)):
+            api_key = self._get_next_key()
+            if not api_key:
+                break
+            start_time = time.time()
+            try:
+                if topic is None:
+                    response = self._do_search(query, api_key, max_results, days=days)
+                else:
+                    response = self._do_search(query, api_key, max_results, days=days, topic=topic)
+                response.search_time = time.time() - start_time
 
-            if response.success:
-                self._record_success(api_key)
-                logger.info(f"[{self._name}] 搜索 '{query}' 成功，返回 {len(response.results)} 条结果，耗时 {response.search_time:.2f}s")
-            else:
+                if response.success:
+                    self._record_success(api_key)
+                    logger.info(f"[{self._name}] 搜索 '{query}' 成功，返回 {len(response.results)} 条结果，耗时 {response.search_time:.2f}s")
+                    return response
+
                 self._record_error(api_key)
+                last_response = response
+                if not self._is_key_quota_error(response):
+                    return response
+                logger.warning(f"[{self._name}] 当前 API Key 配额/限流不可用，尝试下一个 key")
 
-            return response
+            except Exception as e:
+                self._record_error(api_key)
+                elapsed = time.time() - start_time
+                logger.error(f"[{self._name}] 搜索 '{query}' 失败: {e}")
+                last_response = SearchResponse(
+                    query=query,
+                    results=[],
+                    provider=self._name,
+                    success=False,
+                    error_message=str(e),
+                    search_time=elapsed
+                )
+                if not self._is_key_quota_error(last_response):
+                    return last_response
+                logger.warning(f"[{self._name}] 当前 API Key 配额/限流不可用，尝试下一个 key")
 
-        except Exception as e:
-            self._record_error(api_key)
-            elapsed = time.time() - start_time
-            logger.error(f"[{self._name}] 搜索 '{query}' 失败: {e}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self._name,
-                success=False,
-                error_message=str(e),
-                search_time=elapsed
-            )
+        return last_response or SearchResponse(
+            query=query,
+            results=[],
+            provider=self._name,
+            success=False,
+            error_message=f"{self._name} 所有 API Key 均不可用"
+        )
     
     @staticmethod
     def _extract_domain(url: str) -> str:

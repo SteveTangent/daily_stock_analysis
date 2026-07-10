@@ -21,19 +21,28 @@ from src.search_service import SearchService, TavilySearchProvider
 
 class _FakeTavilyClient:
     response_payload = {"results": []}
+    response_payloads_by_key = {}
+    exceptions_by_key = {}
     init_api_keys = []
     search_calls = []
 
     def __init__(self, api_key=None, **_kwargs):
+        self.api_key = api_key
         type(self).init_api_keys.append(api_key)
 
     def search(self, **kwargs):
         type(self).search_calls.append(kwargs)
+        if self.api_key in type(self).exceptions_by_key:
+            raise type(self).exceptions_by_key[self.api_key]
+        if self.api_key in type(self).response_payloads_by_key:
+            return type(self).response_payloads_by_key[self.api_key]
         return type(self).response_payload
 
     @classmethod
     def reset(cls) -> None:
         cls.response_payload = {"results": []}
+        cls.response_payloads_by_key = {}
+        cls.exceptions_by_key = {}
         cls.init_api_keys = []
         cls.search_calls = []
 
@@ -80,6 +89,48 @@ class TestTavilySearchProvider(unittest.TestCase):
         self.assertEqual(len(resp.results), 1)
         self.assertEqual(resp.results[0].published_date, published_text)
         self.assertEqual(resp.results[0].url, "https://example.com/alibaba-earnings")
+
+    def test_provider_falls_back_to_next_key_when_news_topic_key_is_over_quota(self) -> None:
+        provider = TavilySearchProvider(["quota_key", "backup_key"])
+
+        with self._patch_tavily({"results": []}):
+            _FakeTavilyClient.exceptions_by_key = {
+                "quota_key": RuntimeError("quota exceeded"),
+            }
+            _FakeTavilyClient.response_payloads_by_key = {
+                "backup_key": {
+                    "results": [
+                        {
+                            "title": "Backup key result",
+                            "url": "https://example.com/backup",
+                            "content": "Recovered with second key",
+                            "published_date": "2026-03-20T09:30:00Z",
+                        }
+                    ]
+                }
+            }
+
+            resp = provider.search("BABA latest news", max_results=5, days=3, topic="news")
+
+        self.assertTrue(resp.success)
+        self.assertEqual(_FakeTavilyClient.init_api_keys, ["quota_key", "backup_key"])
+        self.assertEqual(len(_FakeTavilyClient.search_calls), 2)
+        self.assertEqual(resp.results[0].title, "Backup key result")
+
+    def test_provider_reports_failure_after_all_news_topic_keys_are_over_quota(self) -> None:
+        provider = TavilySearchProvider(["quota_key", "backup_key"])
+
+        with self._patch_tavily({"results": []}):
+            _FakeTavilyClient.exceptions_by_key = {
+                "quota_key": RuntimeError("quota exceeded"),
+                "backup_key": RuntimeError("quota exceeded"),
+            }
+
+            resp = provider.search("BABA latest news", max_results=5, days=3, topic="news")
+
+        self.assertFalse(resp.success)
+        self.assertEqual(_FakeTavilyClient.init_api_keys, ["quota_key", "backup_key"])
+        self.assertIn("quota", resp.error_message.lower())
 
     def test_provider_supports_publishedDate_variant(self) -> None:
         provider = TavilySearchProvider(["dummy_key"])

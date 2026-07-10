@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.core.market_strategy import get_market_strategy_blueprint
-from src.market_analyzer import MarketAnalyzer, MarketOverview
+from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
 
 
 class TestMarketStrategyBlueprint(unittest.TestCase):
@@ -91,6 +91,35 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
             purpose="market_review:hk"
         )
         self.assertEqual(overview.up_count, 3)
+
+    def test_cn_market_light_adds_turnover_and_limit_pool_dimensions(self):
+        analyzer = MarketAnalyzer(region="cn")
+        overview = MarketOverview(
+            date="2026-06-30",
+            indices=[MarketIndex(code="000001", name="上证指数", change_pct=1.0)],
+            up_count=2500,
+            down_count=1500,
+            limit_up_count=55,
+            limit_down_count=8,
+            total_amount=12000,
+            limit_up_pool=[
+                {"code": "000001", "consecutive_boards": 4, "break_count": 0},
+                {"code": "000002", "consecutive_boards": 2, "break_count": 1},
+            ],
+        )
+
+        snapshot = analyzer.build_market_light_snapshot(overview)
+        dimensions = snapshot["dimensions"]
+
+        self.assertEqual(snapshot["score"], 68)
+        self.assertEqual(dimensions["breadth"]["weight"], 0.35)
+        self.assertEqual(dimensions["index"]["weight"], 0.25)
+        self.assertEqual(dimensions["limit"]["weight"], 0.20)
+        self.assertEqual(dimensions["turnover"]["weight"], 0.10)
+        self.assertEqual(dimensions["turnover"]["score"], 60)
+        self.assertEqual(dimensions["limit_pool"]["weight"], 0.10)
+        self.assertGreaterEqual(dimensions["limit_pool"]["score"], 70)
+        self.assertTrue(any("连板高度" in reason for reason in snapshot["reasons"]))
 
 
 if __name__ == "__main__":

@@ -148,6 +148,62 @@ class TestFetcherLogging(unittest.TestCase):
         self.assertIn("category=remote_disconnect", log_text)
         self.assertIn("[EfinanceFetcher] 601006 获取失败:", log_text)
 
+    def test_efinance_realtime_quote_prefers_single_stock_latest_quote(self):
+        from data_provider import efinance_fetcher as ef_module
+        from data_provider.realtime_types import get_realtime_circuit_breaker
+
+        fetcher = EfinanceFetcher(sleep_min=0, sleep_max=0)
+        get_realtime_circuit_breaker().reset("efinance")
+        ef_module._realtime_cache["data"] = None
+        ef_module._realtime_cache["timestamp"] = 0
+        latest_calls = []
+
+        def fake_latest_quote(stock_codes):
+            latest_calls.append(stock_codes)
+            return pd.DataFrame(
+                {
+                    "代码": ["600519"],
+                    "名称": ["贵州茅台"],
+                    "最新价": [1510.5],
+                    "涨跌幅": [1.25],
+                    "涨跌额": [18.6],
+                    "成交量": [123456],
+                    "成交额": [188000000.0],
+                    "换手率": [0.42],
+                    "振幅": [2.1],
+                    "最高": [1522.0],
+                    "最低": [1498.0],
+                    "今开": [1500.0],
+                    "量比": [1.18],
+                    "动态市盈率": [24.5],
+                    "总市值": [1900000000000.0],
+                    "流通市值": [1900000000000.0],
+                }
+            )
+
+        def fail_full_market(*_args, **_kwargs):
+            raise AssertionError("single-stock realtime quote must not call full-market get_realtime_quotes")
+
+        fake_efinance = types.SimpleNamespace(
+            stock=types.SimpleNamespace(
+                get_latest_quote=fake_latest_quote,
+                get_realtime_quotes=fail_full_market,
+            )
+        )
+
+        with patch.dict(sys.modules, {"efinance": fake_efinance}):
+            with patch.object(fetcher, "_set_random_user_agent", return_value=None), patch.object(
+                fetcher, "_enforce_rate_limit", return_value=None
+            ):
+                quote = fetcher.get_realtime_quote("600519.SH")
+
+        self.assertIsNotNone(quote)
+        self.assertEqual(latest_calls, ["600519"])
+        self.assertEqual(quote.code, "600519")
+        self.assertEqual(quote.name, "贵州茅台")
+        self.assertAlmostEqual(quote.price, 1510.5)
+        self.assertAlmostEqual(quote.volume_ratio, 1.18)
+
 
 if __name__ == "__main__":
     unittest.main()

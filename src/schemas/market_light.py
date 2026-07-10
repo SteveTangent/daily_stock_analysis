@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 MarketRegion = Literal["cn", "hk", "us"]
@@ -15,6 +15,8 @@ MarketLightDataQuality = Literal["ok", "partial", "unavailable"]
 
 class MarketLightDimension(BaseModel):
     """A single Market Light scoring dimension."""
+
+    model_config = ConfigDict(extra="allow")
 
     score: int = Field(ge=0, le=100)
     available: bool
@@ -26,6 +28,8 @@ class MarketLightDimensions(BaseModel):
     breadth: MarketLightDimension
     index: MarketLightDimension
     limit: MarketLightDimension
+    turnover: Optional[MarketLightDimension] = None
+    limit_pool: Optional[MarketLightDimension] = None
 
 
 class MarketLightSnapshot(BaseModel):

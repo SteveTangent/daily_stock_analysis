@@ -138,6 +138,12 @@ _realtime_cache: Dict[str, Any] = {
     'ttl': 600  # 10分钟缓存有效期
 }
 
+_single_realtime_cache: Dict[str, Any] = {
+    'data': {},
+    'timestamps': {},
+    'ttl': 60,
+}
+
 # ETF 实时行情缓存（与股票分开缓存）
 _etf_realtime_cache: Dict[str, Any] = {
     'data': None,
@@ -624,7 +630,7 @@ class EfinanceFetcher(BaseFetcher):
         """
         获取实时行情数据
         
-        数据来源：ef.stock.get_realtime_quotes()
+        数据来源：ef.stock.get_latest_quote()
         ETF 数据源：ef.stock.get_realtime_quotes(['ETF'])
         
         Args:
@@ -637,6 +643,7 @@ class EfinanceFetcher(BaseFetcher):
         if _is_etf_code(stock_code):
             return self._get_etf_realtime_quote(stock_code)
 
+        stock_code = normalize_stock_code(stock_code)
         import efinance as ef
         circuit_breaker = get_realtime_circuit_breaker()
         source_key = "efinance"
@@ -649,38 +656,37 @@ class EfinanceFetcher(BaseFetcher):
         try:
             # 检查缓存
             current_time = time.time()
-            if (_realtime_cache['data'] is not None and 
-                current_time - _realtime_cache['timestamp'] < _realtime_cache['ttl']):
-                df = _realtime_cache['data']
-                cache_age = int(current_time - _realtime_cache['timestamp'])
-                logger.debug(f"[缓存命中] 实时行情(efinance) - 缓存年龄 {cache_age}s/{_realtime_cache['ttl']}s")
+            cached_df = _single_realtime_cache['data'].get(stock_code)
+            cached_at = _single_realtime_cache['timestamps'].get(stock_code, 0)
+            if cached_df is not None and current_time - cached_at < _single_realtime_cache['ttl']:
+                df = cached_df
+                cache_age = int(current_time - cached_at)
+                logger.debug(f"[缓存命中] 单股实时行情(efinance) - {stock_code} 缓存年龄 {cache_age}s/{_single_realtime_cache['ttl']}s")
             else:
-                # 触发全量刷新
-                logger.info(f"[缓存未命中] 触发全量刷新 实时行情(efinance)")
+                # 单股轻量刷新，避免每次分析拉取全市场行情表
+                logger.info(f"[缓存未命中] 触发单股刷新 实时行情(efinance) {stock_code}")
                 # 防封禁策略
                 self._set_random_user_agent()
                 self._enforce_rate_limit()
                 
-                logger.info(f"[API调用] ef.stock.get_realtime_quotes() 获取实时行情...")
+                logger.info(f"[API调用] ef.stock.get_latest_quote({stock_code}) 获取单股实时行情...")
                 import time as _time
                 api_start = _time.time()
                 
-                # efinance 的实时行情 API (with timeout to avoid indefinite hangs)
-                df = _ef_call_with_timeout(ef.stock.get_realtime_quotes)
+                df = _ef_call_with_timeout(ef.stock.get_latest_quote, stock_code)
                 
                 api_elapsed = _time.time() - api_start
-                logger.info(f"[API返回] ef.stock.get_realtime_quotes 成功: 返回 {len(df)} 只股票, 耗时 {api_elapsed:.2f}s")
+                logger.info(f"[API返回] ef.stock.get_latest_quote 成功: 返回 {len(df)} 只股票, 耗时 {api_elapsed:.2f}s")
                 circuit_breaker.record_success(source_key)
                 
                 # 更新缓存
-                _realtime_cache['data'] = df
-                _realtime_cache['timestamp'] = current_time
-                logger.info(f"[缓存更新] 实时行情(efinance) 缓存已刷新，TTL={_realtime_cache['ttl']}s")
+                _single_realtime_cache['data'][stock_code] = df
+                _single_realtime_cache['timestamps'][stock_code] = current_time
+                logger.info(f"[缓存更新] 单股实时行情(efinance) {stock_code} 缓存已刷新，TTL={_single_realtime_cache['ttl']}s")
             
             # 查找指定股票
-            # efinance 返回的列名可能是 '股票代码' 或 'code'
-            code_col = '股票代码' if '股票代码' in df.columns else 'code'
-            row = df[df[code_col] == stock_code]
+            code_col = '股票代码' if '股票代码' in df.columns else ('代码' if '代码' in df.columns else 'code')
+            row = df[df[code_col].astype(str) == stock_code]
             if row.empty:
                 logger.info(f"[API返回] 未找到股票 {stock_code} 的实时行情")
                 return None
@@ -689,7 +695,7 @@ class EfinanceFetcher(BaseFetcher):
             
             # 使用 realtime_types.py 中的统一转换函数
             # 获取列名（可能是中文或英文）
-            name_col = '股票名称' if '股票名称' in df.columns else 'name'
+            name_col = '股票名称' if '股票名称' in df.columns else ('名称' if '名称' in df.columns else 'name')
             price_col = '最新价' if '最新价' in df.columns else 'price'
             pct_col = '涨跌幅' if '涨跌幅' in df.columns else 'pct_chg'
             chg_col = '涨跌额' if '涨跌额' in df.columns else 'change'
@@ -702,9 +708,10 @@ class EfinanceFetcher(BaseFetcher):
             open_col = '开盘' if '开盘' in df.columns else 'open'
             # efinance 也返回量比、市盈率、市值等字段
             vol_ratio_col = '量比' if '量比' in df.columns else 'volume_ratio'
-            pe_col = '市盈率' if '市盈率' in df.columns else 'pe_ratio'
+            pe_col = '市盈率' if '市盈率' in df.columns else ('动态市盈率' if '动态市盈率' in df.columns else 'pe_ratio')
             total_mv_col = '总市值' if '总市值' in df.columns else 'total_mv'
             circ_mv_col = '流通市值' if '流通市值' in df.columns else 'circ_mv'
+            pre_close_col = '昨日收盘' if '昨日收盘' in df.columns else 'pre_close'
             
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
@@ -720,6 +727,7 @@ class EfinanceFetcher(BaseFetcher):
                 high=safe_float(row.get(high_col)),
                 low=safe_float(row.get(low_col)),
                 open_price=safe_float(row.get(open_col)),
+                pre_close=safe_float(row.get(pre_close_col)),
                 volume_ratio=safe_float(row.get(vol_ratio_col)),  # 量比
                 pe_ratio=safe_float(row.get(pe_col)),  # 市盈率
                 total_mv=safe_float(row.get(total_mv_col)),  # 总市值
@@ -731,7 +739,7 @@ class EfinanceFetcher(BaseFetcher):
             return quote
             
         except FuturesTimeoutError:
-            logger.info(f"[超时] ef.stock.get_realtime_quotes() 超过 {_EF_CALL_TIMEOUT}s，跳过 {stock_code}")
+            logger.info(f"[超时] ef.stock.get_latest_quote() 超过 {_EF_CALL_TIMEOUT}s，跳过 {stock_code}")
             circuit_breaker.record_failure(source_key, "timeout")
             return None
         except Exception as e:

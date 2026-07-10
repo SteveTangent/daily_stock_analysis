@@ -90,6 +90,7 @@ class MarketOverview:
     limit_up_count: int = 0             # 涨停家数
     limit_down_count: int = 0           # 跌停家数
     total_amount: float = 0.0           # 两市成交额（亿元）
+    limit_up_pool: List[Dict[str, Any]] = field(default_factory=list)  # 涨停池/连板梯队
     # north_flow: float = 0.0           # 北向资金净流入（亿元）- 已废弃，接口不可用
     
     # 板块涨幅榜
@@ -341,6 +342,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         # 2. 获取涨跌统计（A 股有，美股无等效数据）
         if self.profile.has_market_stats:
             self._get_market_statistics(overview)
+            self._get_limit_up_pool(overview)
 
         # 3. 获取板块涨跌榜（A 股有，美股暂无）
         if self.profile.has_sector_rankings:
@@ -425,6 +427,22 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
         except Exception as e:
             logger.error("[大盘] %s action=get_market_stats status=failed error=%s", self._log_context(), e)
+
+    def _get_limit_up_pool(self, overview: MarketOverview):
+        """获取涨停池/连板梯队，用于 A 股短线情绪维度。"""
+        try:
+            if not hasattr(self.data_manager, "get_limit_up_pool"):
+                return
+            logger.info("[大盘] %s action=get_limit_up_pool status=start", self._log_context())
+            pool = self.data_manager.get_limit_up_pool(n=20)
+            overview.limit_up_pool = list(pool or [])
+            logger.info(
+                "[大盘] %s action=get_limit_up_pool status=success count=%d",
+                self._log_context(),
+                len(overview.limit_up_pool),
+            )
+        except Exception as e:
+            logger.warning("[大盘] %s action=get_limit_up_pool status=failed error=%s", self._log_context(), e)
 
     def _get_sector_rankings(self, overview: MarketOverview):
         """获取板块涨跌榜"""
@@ -879,11 +897,22 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             reasons.append(f"主要指数平均涨跌幅 {avg_change:+.2f}%")
         if overview.limit_up_count or overview.limit_down_count:
             reasons.append(f"涨跌停差 {overview.limit_up_count - overview.limit_down_count:+d}")
-        if not reasons and overview.total_amount:
+        if overview.total_amount:
             reasons.append(f"成交额 {overview.total_amount:.0f} 亿，{self._describe_turnover(overview.total_amount)}")
+        pool_items = [item for item in overview.limit_up_pool if isinstance(item, dict)]
+        if pool_items:
+            max_boards = max(
+                self._safe_pool_int(item, ["consecutive_boards", "连板数", "连板", "height"])
+                for item in pool_items
+            )
+            total_breaks = sum(
+                self._safe_pool_int(item, ["break_count", "炸板次数", "炸板数"])
+                for item in pool_items
+            )
+            reasons.append(f"连板高度 {max_boards} 板，炸板次数 {total_breaks}，短线情绪需结合梯队确认")
         if not reasons:
             reasons.append("结构化涨跌数据有限，按可用行情综合判断")
-        return reasons[:4]
+        return reasons[:5]
 
     def _build_market_light_reasons_en(self, overview: MarketOverview, score: int) -> List[str]:
         participation = overview.up_count + overview.down_count
@@ -902,11 +931,22 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             reasons.append(f"average major-index change {avg_change:+.2f}%")
         if overview.limit_up_count or overview.limit_down_count:
             reasons.append(f"limit-up/down spread {overview.limit_up_count - overview.limit_down_count:+d}")
-        if not reasons and overview.total_amount:
+        if overview.total_amount:
             reasons.append(f"turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})")
+        pool_items = [item for item in overview.limit_up_pool if isinstance(item, dict)]
+        if pool_items:
+            max_boards = max(
+                self._safe_pool_int(item, ["consecutive_boards", "连板数", "连板", "height"])
+                for item in pool_items
+            )
+            total_breaks = sum(
+                self._safe_pool_int(item, ["break_count", "炸板次数", "炸板数"])
+                for item in pool_items
+            )
+            reasons.append(f"limit-up chain height {max_boards}, failed limit attempts {total_breaks}")
         if not reasons:
             reasons.append("limited structured breadth data; using available market inputs")
-        return reasons[:4]
+        return reasons[:5]
 
     def _build_indices_block(self, overview: MarketOverview) -> str:
         """构建指数行情表格"""
@@ -1058,6 +1098,45 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return "缩量观望"
         return "暂无数据"
 
+    @staticmethod
+    def _turnover_score(total_amount: float) -> int:
+        if total_amount >= 15000:
+            return 80
+        if total_amount >= 9000:
+            return 60
+        if total_amount > 0:
+            return 42
+        return 50
+
+    @staticmethod
+    def _safe_pool_int(item: Dict[str, Any], keys: List[str]) -> int:
+        for key in keys:
+            try:
+                value = item.get(key)
+                if value not in (None, ""):
+                    return int(float(value))
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    def _limit_pool_score(self, pool: List[Dict[str, Any]]) -> int:
+        if not pool:
+            return 50
+        boards = [
+            self._safe_pool_int(item, ["consecutive_boards", "连板数", "连板", "height"])
+            for item in pool
+            if isinstance(item, dict)
+        ]
+        breaks = [
+            self._safe_pool_int(item, ["break_count", "炸板次数", "炸板数"])
+            for item in pool
+            if isinstance(item, dict)
+        ]
+        max_boards = max(boards or [1])
+        avg_breaks = sum(breaks) / len(breaks) if breaks else 0.0
+        score = 50 + min(max_boards, 6) * 7 - min(avg_breaks, 5) * 4
+        return int(max(0, min(100, round(score))))
+
     def _build_market_light_scores(self, overview: MarketOverview) -> Dict[str, Any]:
         """Build the canonical Market Light scores used by reports and alerts."""
 
@@ -1085,15 +1164,33 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "index": {"score": index_score, "available": index_available},
             "limit": {"score": limit_score, "available": limit_available},
         }
+        weights = {"breadth": 0.45, "index": 0.35, "limit": 0.20}
+        if self.region == "cn" and self.profile.has_market_stats:
+            weights = {"breadth": 0.35, "index": 0.25, "limit": 0.20, "turnover": 0.10, "limit_pool": 0.10}
+            dimensions = {
+                "breadth": {"score": breadth_score, "available": breadth_available, "weight": weights["breadth"]},
+                "index": {"score": index_score, "available": index_available, "weight": weights["index"]},
+                "limit": {"score": limit_score, "available": limit_available, "weight": weights["limit"]},
+                "turnover": {
+                    "score": self._turnover_score(float(overview.total_amount or 0.0)),
+                    "available": bool(overview.total_amount),
+                    "weight": weights["turnover"],
+                },
+                "limit_pool": {
+                    "score": self._limit_pool_score(list(overview.limit_up_pool or [])),
+                    "available": bool(overview.limit_up_pool),
+                    "weight": weights["limit_pool"],
+                },
+            }
 
         if not index_available:
             data_quality = "unavailable"
-        elif all(dimension["available"] for dimension in dimensions.values()):
+        elif all(dimensions[key]["available"] for key in ("breadth", "index", "limit")):
             data_quality = "ok"
         else:
             data_quality = "partial"
 
-        score = int(round(breadth_score * 0.45 + index_score * 0.35 + limit_score * 0.20))
+        score = int(round(sum(dimensions[key]["score"] * weight for key, weight in weights.items())))
         if self._get_review_language() == "en":
             if score >= 70:
                 label = "risk-on"

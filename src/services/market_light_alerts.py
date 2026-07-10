@@ -349,7 +349,11 @@ def _base_diagnostics(snapshot: MarketLightSnapshot) -> Dict[str, Any]:
 
 def _missing_dimensions(snapshot: MarketLightSnapshot) -> list[str]:
     dimensions = snapshot.dimensions.model_dump()
-    return sorted(name for name, item in dimensions.items() if not item.get("available"))
+    return sorted(
+        name
+        for name, item in dimensions.items()
+        if isinstance(item, dict) and not item.get("available")
+    )
 
 
 def _positive_float(value: Any, field_name: str) -> float:

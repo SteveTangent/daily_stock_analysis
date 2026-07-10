@@ -495,6 +495,53 @@ def _normalize_market_review_heading(value: Any) -> str:
     return " ".join(value.lstrip("#").strip().lower().split())
 
 
+def _market_light_score(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        score = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    return max(0, min(100, score))
+
+
+def _market_review_sentiment_score(
+    *,
+    market_light_snapshots: Optional[Dict[str, Dict[str, Any]]] = None,
+    market_review_payload: Optional[Dict[str, Any]] = None,
+) -> int:
+    scores: list[int] = []
+    if isinstance(market_review_payload, dict):
+        market_light = market_review_payload.get("market_light")
+        if isinstance(market_light, dict):
+            score = _market_light_score(market_light.get("score"))
+            if score is not None:
+                return score
+
+        markets = market_review_payload.get("markets")
+        if isinstance(markets, dict):
+            for payload in markets.values():
+                if not isinstance(payload, dict):
+                    continue
+                market_light = payload.get("market_light")
+                if isinstance(market_light, dict):
+                    score = _market_light_score(market_light.get("score"))
+                    if score is not None:
+                        scores.append(score)
+
+    if not scores and isinstance(market_light_snapshots, dict):
+        for snapshot in market_light_snapshots.values():
+            if not isinstance(snapshot, dict):
+                continue
+            score = _market_light_score(snapshot.get("score"))
+            if score is not None:
+                scores.append(score)
+
+    if scores:
+        return int(round(sum(scores) / len(scores)))
+    return 50
+
+
 def _persist_market_review_history(
     *,
     review_report: str,
@@ -523,7 +570,10 @@ def _persist_market_review_history(
         result = AnalysisResult(
             code=MARKET_REVIEW_HISTORY_CODE,
             name=stock_name,
-            sentiment_score=50,
+            sentiment_score=_market_review_sentiment_score(
+                market_light_snapshots=market_light_snapshots,
+                market_review_payload=market_review_payload,
+            ),
             trend_prediction=trend_prediction,
             operation_advice=operation_advice,
             analysis_summary=summary,
